@@ -186,18 +186,28 @@ async function generateWithGemini(prompt) {
         } catch (e) {
             console.error("Failed to parse extracted JSON", e);
             try {
-                return JSON.parse(pageText);
+                // Attempt to repair common JSON errors (unescaped newlines)
+                const repaired = jsonString.replace(/(?<=: ")([\s\S]*?)(?=")/g, (match) => {
+                    // This simple regex is risky for nested quotes, but handles simple cases.
+                    // Better approach: Replace literal newlines/tabs with escaped versions.
+                    return match.replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+                });
+                return JSON.parse(repaired);
             } catch (e2) {
-                return { error: 'Failed to parse JSON', raw: jsonString || pageText };
+                // Final fallback: aggressive cleaning
+                try {
+                    // Replace all literal newlines with \n, assuming they are mostly inside strings if structure is maintained
+                    // This is a hail mary.
+                    const aggressiveRepair = jsonString.replace(/\n/g, "\\n").replace(/\r/g, "").replace(/\t/g, "\\t");
+                    return JSON.parse(aggressiveRepair);
+                } catch (e3) {
+                    return { error: 'Failed to parse JSON', raw: jsonString || pageText };
+                }
             }
         }
 
     } catch (error) {
         console.error('Error in Playwright script:', error);
-        // Do not close context here, keeping it alive for next request?
-        // But if it's broken, maybe we should close strict? 
-        // For now, let's keep it open, but maybe reload page next time.
-        // await page.screenshot({ path: 'debug_gemini_error.png' });
         throw error;
     }
 }
