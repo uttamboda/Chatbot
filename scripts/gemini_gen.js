@@ -1,38 +1,61 @@
 const { chromium } = require('playwright');
 const path = require('path');
 
-async function generateWithGemini(prompt) {
+let context = null;
+let page = null;
+
+async function getPage() {
+    if (page && !page.isClosed()) {
+        return page;
+    }
+
     const userDataDir = path.join(__dirname, '../user_data');
-    const context = await chromium.launchPersistentContext(userDataDir, {
-        headless: false, // Run in headful mode to see what's happening
-        args: ['--start-maximized'] // Optional: start maximized
+    context = await chromium.launchPersistentContext(userDataDir, {
+        headless: false,
+        args: ['--start-maximized']
     });
 
-    const page = await context.newPage();
+    page = await context.pages()[0] || await context.newPage();
 
-    try {
+    // Check if we are on the right page
+    if (!page.url().includes('gemini.google.com')) {
         await page.goto('https://gemini.google.com/app');
+    }
+
+    return page;
+}
+
+async function generateWithGemini(prompt) {
+    try {
+        const page = await getPage();
 
         const textAreaSelector = 'div[aria-label="Enter a prompt for Gemini"]';
-        // Wait for the prompt text area
-        await page.waitForSelector(textAreaSelector, { timeout: 60000 });
+
+        // Ensure the element is there
+        try {
+            await page.waitForSelector(textAreaSelector, { timeout: 10000 });
+        } catch (e) {
+            console.log("Input box not found, reloading...");
+            await page.reload();
+            await page.waitForSelector(textAreaSelector, { timeout: 30000 });
+        }
 
         // Get the initial count of message containers
-        // 'model-response' is the custom element used by Gemini for AI responses.
         const responseSelector = 'model-response';
-
         const initialCount = await page.$$eval(responseSelector, els => els.length);
 
         // Fill the prompt
         await page.click(textAreaSelector);
+
+        // Strict prompt addition
         const strictPrompt = prompt + " \n\nOutput only valid JSON. Do not include markdown formatting (like ```json) if possible, but if you do, I will parse it. Do not include any explanations. Just the raw JSON data.";
+
         await page.keyboard.type(strictPrompt);
         await page.keyboard.press('Enter');
 
         console.log('Prompt sent. Waiting for new response...');
 
         // Wait for a new response element to appear
-        // This confirms Gemini has accepted the prompt and started a new turn
         const newResponseElement = await page.waitForFunction(
             ({ selector, count }) => {
                 const elements = document.querySelectorAll(selector);
@@ -44,8 +67,7 @@ async function generateWithGemini(prompt) {
 
         console.log('New response element detected. Waiting for text stability...');
 
-        // Wait for the text in the NEW element to stabilize
-        // This avoids checking the whole page
+        // Wait for stability
         await page.evaluate(async ({ selector, index }) => {
             const getElement = () => document.querySelectorAll(selector)[index];
 
@@ -65,8 +87,7 @@ async function generateWithGemini(prompt) {
                         lastText = currentText;
                     }
 
-                    // Wait for 2 seconds of stability (4 * 500ms)
-                    if (stabilityCount >= 4) {
+                    if (stabilityCount >= 4) { // 2 seconds stable
                         clearInterval(checkInterval);
                         resolve();
                     }
@@ -76,7 +97,6 @@ async function generateWithGemini(prompt) {
 
         console.log('Response stabilized. Extracting content...');
 
-        // Get the text of the last response
         const pageText = await page.evaluate((selector) => {
             const elements = document.querySelectorAll(selector);
             return elements[elements.length - 1].innerText;
@@ -85,14 +105,38 @@ async function generateWithGemini(prompt) {
         // Extract JSON
         let jsonString = null;
 
-        // 1. Try to find markdown code block first (most reliable)
         const jsonMatch = pageText.match(/```json\n([\s\S]*?)\n```/);
         if (jsonMatch && jsonMatch[1]) {
             jsonString = jsonMatch[1];
         } else {
-            // 2. Try to find the first valid JSON object by brace counting
             const startIndex = pageText.indexOf('{');
-            if (startIndex !== -1) {
+            const startArrIndex = pageText.indexOf('[');
+
+            // Determine if object or array comes first/exists
+            let useArray = false;
+            // logic to pick the first one that looks like the start of our JSON
+            if (startArrIndex !== -1 && (startIndex === -1 || startArrIndex < startIndex)) {
+                useArray = true; // It's an array
+            }
+
+            if (useArray) {
+                let braceCount = 0;
+                let endArrIndex = -1;
+                for (let i = startArrIndex; i < pageText.length; i++) {
+                    if (pageText[i] === '[') {
+                        braceCount++;
+                    } else if (pageText[i] === ']') {
+                        braceCount--;
+                        if (braceCount === 0) {
+                            endArrIndex = i;
+                            break;
+                        }
+                    }
+                }
+                if (endArrIndex !== -1) {
+                    jsonString = pageText.substring(startArrIndex, endArrIndex + 1);
+                }
+            } else if (startIndex !== -1) {
                 let braceCount = 0;
                 let endIndex = -1;
                 for (let i = startIndex; i < pageText.length; i++) {
@@ -111,29 +155,6 @@ async function generateWithGemini(prompt) {
                     jsonString = pageText.substring(startIndex, endIndex + 1);
                 }
             }
-
-            // 3. If no object found, try to find array
-            if (!jsonString) {
-                const startArrIndex = pageText.indexOf('[');
-                if (startArrIndex !== -1) {
-                    let braceCount = 0;
-                    let endArrIndex = -1;
-                    for (let i = startArrIndex; i < pageText.length; i++) {
-                        if (pageText[i] === '[') {
-                            braceCount++;
-                        } else if (pageText[i] === ']') {
-                            braceCount--;
-                            if (braceCount === 0) {
-                                endArrIndex = i;
-                                break;
-                            }
-                        }
-                    }
-                    if (endArrIndex !== -1) {
-                        jsonString = pageText.substring(startArrIndex, endArrIndex + 1);
-                    }
-                }
-            }
         }
 
         if (!jsonString) {
@@ -141,12 +162,10 @@ async function generateWithGemini(prompt) {
         }
 
         try {
-            // Clean up common issues
             jsonString = jsonString.replace(/```json/g, '').replace(/```/g, '');
             return JSON.parse(jsonString);
         } catch (e) {
             console.error("Failed to parse extracted JSON", e);
-            // Last ditch effort: try to parse the whole text if it's clean
             try {
                 return JSON.parse(pageText);
             } catch (e2) {
@@ -156,10 +175,11 @@ async function generateWithGemini(prompt) {
 
     } catch (error) {
         console.error('Error in Playwright script:', error);
-        await page.screenshot({ path: 'debug_gemini_error.png' });
+        // Do not close context here, keeping it alive for next request?
+        // But if it's broken, maybe we should close strict? 
+        // For now, let's keep it open, but maybe reload page next time.
+        // await page.screenshot({ path: 'debug_gemini_error.png' });
         throw error;
-    } finally {
-        await context.close();
     }
 }
 
