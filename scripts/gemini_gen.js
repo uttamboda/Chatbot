@@ -25,6 +25,16 @@ async function getPage() {
     return page;
 }
 
+// Helper for random delay
+const randomDelay = (min, max) => new Promise(resolve => setTimeout(resolve, Math.random() * (max - min) + min));
+
+async function humanType(page, text) {
+    for (const char of text) {
+        await page.keyboard.type(char);
+        await randomDelay(30, 100); // Random delay between keystrokes
+    }
+}
+
 async function generateWithGemini(prompt) {
     try {
         const page = await getPage();
@@ -44,13 +54,22 @@ async function generateWithGemini(prompt) {
         const responseSelector = 'model-response';
         const initialCount = await page.$$eval(responseSelector, els => els.length);
 
+        // Human-like pause before interaction
+        await randomDelay(1000, 3000);
+
         // Fill the prompt
         await page.click(textAreaSelector);
+
+        await randomDelay(500, 1500);
 
         // Strict prompt addition
         const strictPrompt = prompt + " \n\nOutput only valid JSON. Do not include markdown formatting (like ```json) if possible, but if you do, I will parse it. Do not include any explanations. Just the raw JSON data.";
 
-        await page.keyboard.type(strictPrompt);
+        // Use human-like typing with built-in delay
+        // 50-75ms per character is a reasonable human speed
+        await page.keyboard.type(strictPrompt, { delay: 50 });
+
+        await randomDelay(500, 1000);
         await page.keyboard.press('Enter');
 
         console.log('Prompt sent. Waiting for new response...');
