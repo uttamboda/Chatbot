@@ -1,5 +1,8 @@
-const { chromium } = require('playwright');
+const { chromium } = require('playwright-extra');
+const stealth = require('puppeteer-extra-plugin-stealth')();
 const path = require('path');
+
+chromium.use(stealth);
 
 let context = null;
 let page = null;
@@ -11,11 +14,23 @@ async function getPage() {
 
     const userDataDir = path.join(__dirname, '../user_data');
     context = await chromium.launchPersistentContext(userDataDir, {
-        headless: false,
-        args: ['--start-maximized']
+        headless: false, // Stealth works best with headless: false, even on server
+        args: [
+            '--start-maximized',
+            '--disable-blink-features=AutomationControlled', // Critical flag
+            '--no-sandbox', // Often needed for VPS
+            '--disable-setuid-sandbox'
+        ],
+        viewport: null // Uses window size
     });
 
     page = await context.pages()[0] || await context.newPage();
+
+    // Randomize User Agent slightly (optional but helpful)
+    const userAgent = await page.evaluate(() => navigator.userAgent);
+    await page.setExtraHTTPHeaders({
+        'User-Agent': userAgent.replace('Headless', '') // Ensure no Headless signature
+    });
 
     // Check if we are on the right page
     if (!page.url().includes('gemini.google.com')) {
